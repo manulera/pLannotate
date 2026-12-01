@@ -1,6 +1,11 @@
 """Tests for external annotation-tool integrations."""
 
 import logging
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -22,6 +27,64 @@ def test_external_search_failure_includes_tool_diagnostic(monkeypatch):
 
     with pytest.raises(RuntimeError, match="cmscan.*database missing"):
         common.run_command("cmscan query.fa", "cmscan")
+
+
+def test_external_search_runs_without_a_timeout_by_default(monkeypatch):
+    observed = {}
+    monkeypatch.delenv("PLANNOTATE_TOOL_TIMEOUT", raising=False)
+
+    def fake_run(arguments, **kwargs):
+        observed.update(kwargs)
+        return CompletedProcess(arguments, 0, "", "")
+
+    monkeypatch.setattr(common.subprocess, "run", fake_run)
+    common.run_command("cmscan query.fa", "cmscan")
+
+    assert observed["timeout"] is None
+
+
+def test_external_search_is_stopped_at_the_timeout(monkeypatch):
+    monkeypatch.setenv("PLANNOTATE_TOOL_TIMEOUT", "0.2")
+
+    with pytest.raises(RuntimeError, match="sleep timed out after 0.2 seconds"):
+        common.run_command("sleep 30", "sleep")
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    # a killed process nobody has reaped yet is a zombie, not a running one
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="parent-death signal is Linux-only")
+def test_external_search_dies_with_its_parent(tmp_path):
+    # a gunicorn worker killed mid-request must not leave its search tool running
+    pid_file = tmp_path / "tool.pid"
+    script = (
+        "from plannotate._tools import common\n"
+        f"common.run_command(['sh', '-c', 'echo $$ > {pid_file}; exec sleep 60'], 'sh')"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", script])
+    try:
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            assert time.monotonic() < deadline, "the tool never started"
+            time.sleep(0.05)
+        tool = int(pid_file.read_text())
+        assert _is_running(tool)
+
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait()
+
+        deadline = time.monotonic() + 5
+        while _is_running(tool):
+            assert time.monotonic() < deadline, "the tool outlived its parent"
+            time.sleep(0.05)
+    finally:
+        parent.kill()
 
 
 def test_blast_reports_execution_and_hit_count(monkeypatch, tmp_path, caplog):
