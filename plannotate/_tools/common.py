@@ -1,15 +1,11 @@
 """Execution and file helpers shared by external annotation tools."""
 
-import ctypes
 import logging
 import os
 import shlex
-import signal
 import subprocess
-import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,11 +15,6 @@ from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
 logger = logging.getLogger(__name__)
-
-# Linux only: prctl lets a child ask to be killed when its parent dies. Elsewhere
-# tools simply outlive a killed parent, as before.
-_PR_SET_PDEATHSIG = 1
-_prctl = ctypes.CDLL(None, use_errno=True).prctl if sys.platform == "linux" else None
 
 
 def normalize_queries(sequence: "str | Mapping[str, str]") -> dict[str, str]:
@@ -44,29 +35,6 @@ def _tool_timeout() -> float | None:
     return float(value) if value else None
 
 
-def _die_with_parent(prctl: Callable[..., int], parent: int) -> None:
-    """Have the kernel kill this process when ``parent`` dies.
-
-    NOTE: this runs in the child between fork and exec, while other threads of the
-    parent may hold locks, so it must stay minimal: no imports, logging or allocation.
-    """
-    prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
-    # the parent may have died before prctl took effect
-    if os.getppid() != parent:
-        os.kill(os.getpid(), signal.SIGKILL)
-
-
-def _tool_preexec() -> Callable[[], None] | None:
-    """Return what the tool runs before exec, so it does not outlive this process.
-
-    When a gunicorn worker is killed mid-request, its tool would otherwise keep
-    running, and using CPU, with nobody waiting for the result.
-    """
-    if _prctl is None:
-        return None
-    return partial(_die_with_parent, _prctl, os.getpid())
-
-
 def run_command(command: str | Sequence[str], tool: str) -> None:
     """Run an external tool and include its diagnostic output in failures.
 
@@ -81,7 +49,6 @@ def run_command(command: str | Sequence[str], tool: str) -> None:
             capture_output=True,
             text=True,
             timeout=timeout,
-            preexec_fn=_tool_preexec(),
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"{tool} is not installed or available on PATH") from exc
